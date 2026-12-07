@@ -1,0 +1,638 @@
+diff --git a/src/Common/version.h b/src/Common/version.h
+index 36925a5..2cdae3c 100644
+--- a/src/Common/version.h
++++ b/src/Common/version.h
+@@ -2,7 +2,7 @@
+ 
+ #define EMULATOR_NAME					"Cemu"
+ 
+-#define EMULATOR_VERSION_SUFFIX			""
++#define EMULATOR_VERSION_SUFFIX			"-ONM-Wiimote-v0.3.0"
+ 
+ #define _XSTRINGFY(s) _STRINGFY(s)
+ #define _STRINGFY(s) #s
+diff --git a/src/gui/input/InputAPIAddWindow.cpp b/src/gui/input/InputAPIAddWindow.cpp
+index 688ee14..14f7304 100644
+--- a/src/gui/input/InputAPIAddWindow.cpp
++++ b/src/gui/input/InputAPIAddWindow.cpp
+@@ -165,6 +165,8 @@ std::unique_ptr<ControllerProviderSettings> InputAPIAddWindow::get_settings() co
+ void InputAPIAddWindow::on_api_selected(wxCommandEvent& event)
+ {
+ 	discard_thread_result();
++	m_ok_button->Disable();
++	m_controller.reset();
+ 
+ 	if (m_input_api->GetSelection() == wxNOT_FOUND)
+ 		return;
+@@ -196,6 +198,12 @@ void InputAPIAddWindow::on_api_selected(wxCommandEvent& event)
+         // so as a quick and dirty workaround we fill the list here
+         wxCommandEvent tmpCmdEvt;
+         on_controller_dropdown(tmpCmdEvt);
++#else
++        // Start the first asynchronous Wii Remote lookup as soon as its API is chosen.
++        if (selection == to_wxString(to_string(InputAPI::Wiimote))) {
++            wxCommandEvent tmpCmdEvt;
++            on_controller_dropdown(tmpCmdEvt);
++        }
+ #endif
+     }
+ 
+diff --git a/src/gui/input/PairingDialog.cpp b/src/gui/input/PairingDialog.cpp
+index 350fce8..b2d36af 100644
+--- a/src/gui/input/PairingDialog.cpp
++++ b/src/gui/input/PairingDialog.cpp
+@@ -149,6 +149,7 @@ void PairingDialog::WorkerThread()
+ 	}
+ 
+ 	BluetoothFindRadioClose(radioFind);
++	stdx::scope_exit closeRadio([&]() { CloseHandle(radio); });
+ 
+ 	BLUETOOTH_RADIO_INFO radioInfo =
+ 		{
+@@ -166,12 +167,12 @@ void PairingDialog::WorkerThread()
+ 			.dwSize = sizeof(BLUETOOTH_DEVICE_SEARCH_PARAMS),
+ 
+ 			.fReturnAuthenticated = FALSE,
+-			.fReturnRemembered = FALSE,
++			.fReturnRemembered = TRUE,
+ 			.fReturnUnknown = TRUE,
+ 			.fReturnConnected = FALSE,
+ 
+ 			.fIssueInquiry = TRUE,
+-			.cTimeoutMultiplier = 5,
++			.cTimeoutMultiplier = 2,
+ 
+ 			.hRadio = radio};
+ 
+@@ -190,7 +191,7 @@ void PairingDialog::WorkerThread()
+ 
+ 		while (!m_threadShouldQuit)
+ 		{
+-			if (info.szName == wiimoteName || info.szName == wiiUProControllerName)
++			if (info.szName == wiimoteName || std::wstring_view(info.szName) == L"Nintendo RVL-CNT-01-TR" || info.szName == wiiUProControllerName)
+ 			{
+ 				BluetoothFindDeviceClose(deviceFind);
+ 
+@@ -199,10 +200,13 @@ void PairingDialog::WorkerThread()
+ 				wchar_t passwd[6] = {radioInfo.address.rgBytes[0], radioInfo.address.rgBytes[1], radioInfo.address.rgBytes[2], radioInfo.address.rgBytes[3], radioInfo.address.rgBytes[4], radioInfo.address.rgBytes[5]};
+ 				DWORD bthResult = BluetoothAuthenticateDevice(nullptr, radio, &info, passwd, 6);
+ 				if (bthResult != ERROR_SUCCESS)
+-				{
+-					UpdateCallback(PairingState::PairingFailed);
+-					return;
+-				}
++                {
++                    cemuLog_log(LogType::Force, "ONM Wiimote: Bluetooth authentication result {}", bthResult);
++                    if (info.szName == wiiUProControllerName) {
++                        UpdateCallback(PairingState::PairingFailed);
++                        return;
++                    }
++                }
+ 
+ 				bthResult = BluetoothSetServiceState(radio, &info, &bthHidGuid, BLUETOOTH_SERVICE_ENABLE);
+ 				if (bthResult != ERROR_SUCCESS)
+@@ -211,8 +215,16 @@ void PairingDialog::WorkerThread()
+ 					return;
+ 				}
+ 
+-				UpdateCallback(PairingState::Finished);
+-				return;
++                // A successful HID service request alone does not prove a connection.
++                for (int retry = 0; retry < 16 && !m_threadShouldQuit; ++retry) {
++                    if (BluetoothGetDeviceInfo(radio, &info) == ERROR_SUCCESS && info.fConnected) {
++                        UpdateCallback(PairingState::Finished);
++                        return;
++                    }
++                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
++                }
++                if (!m_threadShouldQuit) UpdateCallback(PairingState::PairingFailed);
++                return;
+ 			}
+ 
+ 			BOOL nextDevResult = BluetoothFindNextDevice(deviceFind, &info);
+diff --git a/src/gui/input/PairingDialog.h b/src/gui/input/PairingDialog.h
+index 02cab4f..31e1c18 100644
+--- a/src/gui/input/PairingDialog.h
++++ b/src/gui/input/PairingDialog.h
+@@ -34,5 +34,5 @@ private:
+     wxButton* m_cancelButton;
+ 
+     std::thread m_thread;
+-    bool m_threadShouldQuit = false;
++    std::atomic_bool m_threadShouldQuit = false;
+ };
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index 004dc2b..2d2038c 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -97,6 +97,9 @@ target_link_libraries(CemuInput PRIVATE
+ )
+ if (ENABLE_HIDAPI)
+ 	target_link_libraries(CemuInput PRIVATE hidapi::hidapi)
++	if(WIN32)
++		target_link_libraries(CemuInput PRIVATE hid setupapi bthprops)
++	endif()
+ endif()
+ 
+ if (ENABLE_WXWIDGETS)
+diff --git a/src/input/api/Wiimote/WiimoteControllerProvider.cpp b/src/input/api/Wiimote/WiimoteControllerProvider.cpp
+index 221d75a..a184c27 100644
+--- a/src/input/api/Wiimote/WiimoteControllerProvider.cpp
++++ b/src/input/api/Wiimote/WiimoteControllerProvider.cpp
+@@ -25,6 +25,7 @@ WiimoteControllerProvider::~WiimoteControllerProvider()
+ 	if (m_running)
+ 	{
+ 		m_running = false;
++		m_writer_cond.notify_all();
+ 		m_writer_thread.join();
+ 		m_reader_thread.join();
+ 		m_connectionThread.join();
+@@ -33,48 +34,15 @@ WiimoteControllerProvider::~WiimoteControllerProvider()
+ 
+ std::vector<std::shared_ptr<ControllerBase>> WiimoteControllerProvider::get_controllers()
+ {
+-	m_connectedDeviceMutex.lock();
+-	auto devices = m_connectedDevices;
+-	m_connectedDeviceMutex.unlock();
+-
+-	std::scoped_lock lock(m_device_mutex);
+-
+-	for (auto& device : devices)
+-	{
+-		const auto writeable = device->write_data({kStatusRequest, 0x00});
+-        if (!writeable)
+-            continue;
+-
+-		bool isDuplicate = false;
+-		ssize_t lowestReplaceableIndex = -1;
+-		for (ssize_t i = m_wiimotes.size() - 1; i >= 0; --i)
+-		{
+-			const auto& wiimoteDevice = m_wiimotes[i].device;
+-			if (wiimoteDevice)
+-			{
+-				if (*wiimoteDevice == *device)
+-				{
+-					isDuplicate = true;
+-					break;
+-				}
+-				continue;
+-			}
+-
+-			lowestReplaceableIndex = i;
+-		}
+-		if (isDuplicate)
+-			continue;
+-		if (lowestReplaceableIndex != -1)
+-			m_wiimotes.replace(lowestReplaceableIndex, std::make_unique<Wiimote>(device));
+-		else
+-			m_wiimotes.push_back(std::make_unique<Wiimote>(device));
+-	}
++	m_scanRequested = true;
++	std::shared_lock lock(m_device_mutex);
+ 
+ 	std::vector<std::shared_ptr<ControllerBase>> result;
+ 	result.reserve(m_wiimotes.size());
+ 	for (size_t i = 0; i < m_wiimotes.size(); ++i)
+ 	{
+-		result.emplace_back(std::make_shared<NativeWiimoteController>(i));
++		if (m_wiimotes[i].device)
++			result.emplace_back(std::make_shared<NativeWiimoteController>(i));
+ 	}
+ 
+ 	return result;
+@@ -82,6 +50,7 @@ std::vector<std::shared_ptr<ControllerBase>> WiimoteControllerProvider::get_cont
+ 
+ bool WiimoteControllerProvider::is_connected(size_t index)
+ {
++	m_scanRequested = true;
+ 	std::shared_lock lock(m_device_mutex);
+ 	return index < m_wiimotes.size() && m_wiimotes[index].device;
+ }
+@@ -155,6 +124,12 @@ void WiimoteControllerProvider::connectionThread()
+ 	SetThreadName("Wiimote-connect");
+ 	while (m_running.load(std::memory_order_relaxed))
+ 	{
++#if BOOST_OS_WINDOWS
++        if (!m_scanRequested) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(250));
++            continue;
++        }
++#endif
+ 		std::vector<WiimoteDevicePtr> devices;
+ #ifdef HAS_HIDAPI
+ 		const auto& hidDevices = HidapiWiimote::get_devices();
+@@ -164,11 +139,26 @@ void WiimoteControllerProvider::connectionThread()
+ 		const auto& l2capDevices = L2CapWiimote::get_devices();
+ 		std::ranges::move(l2capDevices, std::back_inserter(devices));
+ #endif
+-		{
+-			std::scoped_lock lock(m_connectedDeviceMutex);
+-			m_connectedDevices.clear();
+-			std::ranges::move(devices, std::back_inserter(m_connectedDevices));
+-		}
++        for (auto& device : devices)
++        {
++            {
++                std::shared_lock lock(m_device_mutex);
++                if (std::any_of(m_wiimotes.begin(), m_wiimotes.end(), [&](const Wiimote& w) {
++                    return w.device && *w.device == *device;
++                })) continue;
++            }
++            // Hardware probe must not hold the mutex used by the UI.
++            if (!device->write_data({kStatusRequest, 0x00})) continue;
++            std::unique_lock lock(m_device_mutex);
++            size_t index = m_wiimotes.size();
++            for (size_t i = 0; i < m_wiimotes.size(); ++i)
++                if (!m_wiimotes[i].device) { index = i; break; }
++            if (index == m_wiimotes.size())
++                m_wiimotes.push_back(std::make_unique<Wiimote>(device));
++            else
++                m_wiimotes.replace(index, std::make_unique<Wiimote>(device));
++            cemuLog_log(LogType::Force, "ONM Wiimote: registered controller {}", index + 1);
++        }
+ 		std::this_thread::sleep_for(std::chrono::seconds(2));
+ 	}
+ }
+@@ -177,19 +167,10 @@ void WiimoteControllerProvider::connectionThread()
+ void WiimoteControllerProvider::reader_thread()
+ {
+ 	SetThreadName("Wiimote-reader");
+-	std::chrono::steady_clock::time_point lastCheck = {};
+ 	while (m_running.load(std::memory_order_relaxed))
+ 	{
+-		const auto now = std::chrono::steady_clock::now();
+-		if (std::chrono::duration_cast<std::chrono::seconds>(now - lastCheck) > std::chrono::milliseconds(500))
+-		{
+-			// check for new connected wiimotes
+-			get_controllers();
+-			lastCheck = std::chrono::steady_clock::now();
+-		}
+-
+ 		bool receivedAnyPacket = false;
+-		std::shared_lock lock(m_device_mutex);
++		std::unique_lock lock(m_device_mutex);
+ 		for (size_t index = 0; index < m_wiimotes.size(); ++index)
+ 		{
+ 			auto& wiimote = m_wiimotes[index];
+@@ -200,6 +181,8 @@ void WiimoteControllerProvider::reader_thread()
+ 			if (!read_data)
+ 			{
+ 				wiimote.device.reset();
++				std::scoped_lock queue_lock(m_writer_mutex);
++				m_write_queue.remove_if([&](const auto& packet) { return packet.first == index; });
+ 				continue;
+ 			}
+ 			if (read_data->empty())
+@@ -922,61 +905,52 @@ void WiimoteControllerProvider::set_motion_plus(size_t index, bool state)
+ 
+ void WiimoteControllerProvider::writer_thread()
+ {
+-	SetThreadName("Wiimote-writer");
+-	while (m_running.load(std::memory_order_relaxed))
+-	{
+-		std::unique_lock writer_lock(m_writer_mutex);
+-		while (m_write_queue.empty())
+-		{
+-			if (m_writer_cond.wait_for(writer_lock, std::chrono::milliseconds(250)) == std::cv_status::timeout)
+-			{
+-				if (!m_running.load(std::memory_order_relaxed))
+-					return;
+-			}
+-		}
+-
+-		auto index = (size_t)-1;
+-		std::vector<uint8> data;
+-		std::shared_lock device_lock(m_device_mutex);
+-
+-		// get first packet of device which is ready to be sent
+-		const auto now = std::chrono::high_resolution_clock::now();
+-		for (auto it = m_write_queue.begin(); it != m_write_queue.end(); ++it)
+-		{
+-			if (it->first >= m_wiimotes.size())
+-				continue;
+-
+-			const auto delay = m_wiimotes[it->first].data_delay.load(std::memory_order_relaxed);
+-			if (now >= m_wiimotes[it->first].data_ts + std::chrono::milliseconds(delay))
+-			{
+-				index = it->first;
+-				data = it->second;
+-				m_write_queue.erase(it);
+-				break;
+-			}
+-		}
+-		writer_lock.unlock();
+-
+-		if (index != (size_t)-1 && !data.empty())
+-		{
+-			auto& wiimote = m_wiimotes[index];
+-			if (!wiimote.device)
+-				continue;
+-			if (wiimote.rumble)
+-				data[1] |= 1;
+-			if (!wiimote.device->write_data(data))
+-			{
+-				wiimote.device.reset();
+-				wiimote.rumble = false;
+-			}
+-			else
+-				wiimote.data_ts = std::chrono::high_resolution_clock::now();
+-		}
+-		device_lock.unlock();
+-
+-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-		std::this_thread::yield();
+-	}
++    SetThreadName("Wiimote-writer");
++    while (m_running.load(std::memory_order_relaxed))
++    {
++        {
++            std::unique_lock queue_lock(m_writer_mutex);
++            m_writer_cond.wait_for(queue_lock, std::chrono::milliseconds(250), [&] {
++                return !m_running || !m_write_queue.empty();
++            });
++        }
++        if (!m_running) return;
++        size_t index = 0;
++        WiimoteDevicePtr device;
++        std::vector<uint8> data;
++        {
++            std::unique_lock device_lock(m_device_mutex);
++            std::unique_lock queue_lock(m_writer_mutex);
++            const auto now = std::chrono::high_resolution_clock::now();
++            for (auto it = m_write_queue.begin(); it != m_write_queue.end(); )
++            {
++                if (it->first >= m_wiimotes.size() || !m_wiimotes[it->first].device)
++                { it = m_write_queue.erase(it); continue; }
++                auto& remote = m_wiimotes[it->first];
++                if (now < remote.data_ts + std::chrono::milliseconds(remote.data_delay.load()))
++                { ++it; continue; }
++                index = it->first;
++                device = remote.device;
++                data = std::move(it->second);
++                if (remote.rumble && data.size() > 1) data[1] |= 1;
++                remote.data_ts = now;
++                m_write_queue.erase(it);
++                break;
++            }
++        }
++        if (device && !data.empty() && !device->write_data(data))
++        {
++            std::unique_lock lock(m_device_mutex);
++            if (m_wiimotes[index].device == device)
++            {
++                m_wiimotes[index].device.reset();
++                m_wiimotes[index].rumble = false;
++                std::scoped_lock queue_lock(m_writer_mutex);
++                m_write_queue.remove_if([&](const auto& packet) { return packet.first == index; });
++            }
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
+ }
+ 
+ void WiimoteControllerProvider::calibrate(size_t index)
+@@ -1056,12 +1030,7 @@ void WiimoteControllerProvider::send_packet(size_t index, std::vector<uint8> dat
+ {
+ 	cemu_assert(data.size() > 1);
+ 
+-	std::shared_lock device_lock(m_device_mutex);
+-	if (index >= m_wiimotes.size())
+-		return;
+-
+-	device_lock.unlock();
+-
++	// Writer validates the index before sending; avoid recursive device locking from reader.
+ 	std::unique_lock lock(m_writer_mutex);
+ 	m_write_queue.emplace_back(index, data);
+ 	m_writer_cond.notify_one();
+diff --git a/src/input/api/Wiimote/WiimoteControllerProvider.h b/src/input/api/Wiimote/WiimoteControllerProvider.h
+index 90f28d5..0a1b127 100644
+--- a/src/input/api/Wiimote/WiimoteControllerProvider.h
++++ b/src/input/api/Wiimote/WiimoteControllerProvider.h
+@@ -76,12 +76,11 @@ public:
+ 
+ private:
+ 	std::atomic_bool m_running = false;
++	std::atomic_bool m_scanRequested = false;
+ 	std::thread m_reader_thread, m_writer_thread;
+ 	std::shared_mutex m_device_mutex;
+ 
+ 	std::thread m_connectionThread;
+-	std::vector<WiimoteDevicePtr> m_connectedDevices;
+-	std::mutex m_connectedDeviceMutex;
+ 	struct Wiimote
+ 	{
+ 		Wiimote(WiimoteDevicePtr device)
+diff --git a/src/input/api/Wiimote/hidapi/HidapiWiimote.cpp b/src/input/api/Wiimote/hidapi/HidapiWiimote.cpp
+index 5780909..0b5e114 100644
+--- a/src/input/api/Wiimote/hidapi/HidapiWiimote.cpp
++++ b/src/input/api/Wiimote/hidapi/HidapiWiimote.cpp
+@@ -1,5 +1,180 @@
+ #include "HidapiWiimote.h"
+ #include <cwchar>
++#include <cstddef>
++
++#if BOOST_OS_WINDOWS
++#include <windows.h>
++#include <bluetoothapis.h>
++#include <hidsdi.h>
++#include <setupapi.h>
++#include <cwchar>
++
++namespace {
++class WindowsWiimote final : public WiimoteDevice
++{
++public:
++    WindowsWiimote(HANDLE device, std::wstring path) : m_device(device), m_path(std::move(path))
++    {
++        m_read.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        m_write.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    }
++    ~WindowsWiimote() override
++    {
++        if (m_pending) {
++            CancelIoEx(m_device, &m_read);
++            DWORD ignored = 0;
++            GetOverlappedResult(m_device, &m_read, &ignored, TRUE);
++        }
++        CloseHandle(m_device);
++        if (m_read.hEvent) CloseHandle(m_read.hEvent);
++        if (m_write.hEvent) CloseHandle(m_write.hEvent);
++    }
++    bool valid() const { return m_read.hEvent && m_write.hEvent; }
++    bool operator==(const WiimoteDevice& other) const override
++    {
++        const auto* remote = dynamic_cast<const WindowsWiimote*>(&other);
++        return remote && _wcsicmp(m_path.c_str(), remote->m_path.c_str()) == 0;
++    }
++    bool write_data(const std::vector<uint8>& data) override
++    {
++        if (!valid() || data.empty()) return false;
++        ResetEvent(m_write.hEvent);
++        DWORD count = 0;
++        const DWORD size = static_cast<DWORD>(data.size());
++        if (!WriteFile(m_device, data.data(), size, &count, &m_write)) {
++            if (GetLastError() != ERROR_IO_PENDING) return false;
++            if (WaitForSingleObject(m_write.hEvent, 500) != WAIT_OBJECT_0) {
++                CancelIoEx(m_device, &m_write);
++                GetOverlappedResult(m_device, &m_write, &count, TRUE);
++                return false;
++            }
++            if (!GetOverlappedResult(m_device, &m_write, &count, FALSE)) return false;
++        }
++        return count == size;
++    }
++    std::optional<std::vector<uint8>> read_data() override
++    {
++        if (!valid()) return std::nullopt;
++        DWORD count = 0;
++        if (!m_pending) {
++            ResetEvent(m_read.hEvent);
++            m_buffer.fill(0);
++            if (!ReadFile(m_device, m_buffer.data(), static_cast<DWORD>(m_buffer.size()), &count, &m_read)) {
++                if (GetLastError() != ERROR_IO_PENDING) return std::nullopt;
++                m_pending = true;
++            }
++        }
++        if (m_pending) {
++            if (!GetOverlappedResult(m_device, &m_read, &count, FALSE)) {
++                if (GetLastError() == ERROR_IO_INCOMPLETE) return std::vector<uint8>{};
++                m_pending = false;
++                return std::nullopt;
++            }
++            m_pending = false;
++        }
++        if (!count) return std::vector<uint8>{};
++        // Windows normally delivers a fixed 22-byte report; reject incomplete frames.
++        if (count != m_buffer.size()) return std::vector<uint8>{};
++        return std::vector<uint8>(m_buffer.begin(), m_buffer.end());
++    }
++private:
++    HANDLE m_device;
++    std::wstring m_path;
++    OVERLAPPED m_read{}, m_write{};
++    bool m_pending = false;
++    std::array<uint8, 22> m_buffer{};
++};
++
++bool is_remote(const wchar_t* name)
++{
++    return std::wcscmp(name, L"Nintendo RVL-CNT-01") == 0 ||
++           std::wcscmp(name, L"Nintendo RVL-CNT-01-TR") == 0;
++}
++
++// Temporary HID connections do not require a persistent Bluetooth bond.
++// Restrict discovery and stale-entry removal to the two Wii Remote names.
++void discover_bluetooth_remotes()
++{
++    BLUETOOTH_FIND_RADIO_PARAMS params{sizeof(params)};
++    HANDLE radio = nullptr;
++    const auto radios = BluetoothFindFirstRadio(&params, &radio);
++    if (!radios) return;
++    const GUID hid_service = {0x1124, 0, 0x1000, {0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb}};
++    do {
++        for (int phase = 0; phase < 2; ++phase) {
++            BLUETOOTH_DEVICE_SEARCH_PARAMS search{};
++            search.dwSize = sizeof(search);
++            search.hRadio = radio;
++            search.fReturnAuthenticated = TRUE;
++            search.fReturnRemembered = TRUE;
++            search.fReturnConnected = TRUE;
++            search.fReturnUnknown = phase == 1;
++            search.fIssueInquiry = phase == 1;
++            search.cTimeoutMultiplier = phase == 1 ? 2 : 0;
++            BLUETOOTH_DEVICE_INFO info{};
++            info.dwSize = sizeof(info);
++            const auto found = BluetoothFindFirstDevice(&search, &info);
++            if (!found) continue;
++            do {
++                if (!is_remote(info.szName) || info.fConnected) continue;
++                if (phase == 0) {
++                    if (info.fRemembered && !info.fAuthenticated)
++                        BluetoothRemoveDevice(&info.Address);
++                } else {
++                    const auto result = BluetoothSetServiceState(radio, &info, &hid_service, BLUETOOTH_SERVICE_ENABLE);
++                    cemuLog_logDebug(LogType::Force, "ONM Wiimote: temporary HID service result {}", result);
++                }
++            } while (BluetoothFindNextDevice(found, &info));
++            BluetoothFindDeviceClose(found);
++        }
++        CloseHandle(radio);
++    } while (BluetoothFindNextRadio(radios, &radio));
++    BluetoothFindRadioClose(radios);
++}
++
++std::vector<WiimoteDevicePtr> enumerate_windows_remotes()
++{
++    std::vector<WiimoteDevicePtr> result;
++    GUID guid{};
++    HidD_GetHidGuid(&guid);
++    const auto set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
++    if (set == INVALID_HANDLE_VALUE) return result;
++    for (DWORD i = 0; ; ++i) {
++        SP_DEVICE_INTERFACE_DATA entry{};
++        entry.cbSize = sizeof(entry);
++        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &entry)) break;
++        DWORD bytes = 0;
++        SetupDiGetDeviceInterfaceDetailW(set, &entry, nullptr, 0, &bytes, nullptr);
++        if (bytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
++        std::vector<std::byte> storage(bytes);
++        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage.data());
++        detail->cbSize = sizeof(*detail);
++        if (!SetupDiGetDeviceInterfaceDetailW(set, &entry, detail, bytes, nullptr, nullptr)) continue;
++        const auto path = detail->DevicePath;
++        const auto metadata = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
++        if (metadata == INVALID_HANDLE_VALUE) continue;
++        HIDD_ATTRIBUTES attributes{};
++        attributes.Size = sizeof(attributes);
++        const bool identified = HidD_GetAttributes(metadata, &attributes) && attributes.VendorID == 0x057e &&
++            (attributes.ProductID == 0x0306 || attributes.ProductID == 0x0330);
++        wchar_t product[128]{};
++        const bool named = identified && HidD_GetProductString(metadata, product, sizeof(product));
++        CloseHandle(metadata);
++        if (!identified || (named && std::wcscmp(product, L"Nintendo RVL-CNT-01-UC") == 0)) continue;
++        // 0330 is shared with the Pro Controller: require positive Wii Remote identification.
++        if (attributes.ProductID == 0x0330 && (!named || !is_remote(product))) continue;
++        const auto handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++        if (handle == INVALID_HANDLE_VALUE) continue;
++        auto remote = std::make_shared<WindowsWiimote>(handle, path);
++        if (remote->valid()) result.push_back(std::move(remote));
++    }
++    SetupDiDestroyDeviceInfoList(set);
++    return result;
++}
++} // namespace
++#endif
++
+ 
+ static constexpr uint16 WIIMOTE_VENDOR_ID = 0x057e;
+ static constexpr uint16 WIIMOTE_PRODUCT_ID = 0x0306;
+@@ -26,13 +201,18 @@ std::optional<std::vector<uint8>> HidapiWiimote::read_data() {
+ 
+ std::vector<WiimoteDevicePtr> HidapiWiimote::get_devices() {
+     std::vector<WiimoteDevicePtr> wiimote_devices;
++#if BOOST_OS_WINDOWS
++    // The caller is Cemu's connection worker, never the UI thread.
++    discover_bluetooth_remotes();
++    return enumerate_windows_remotes();
++#else
+     hid_init();
+     const auto device_enumeration = hid_enumerate(WIIMOTE_VENDOR_ID, 0x0);
+ 
+     for (auto it = device_enumeration; it != nullptr; it = it->next){
+         if (it->product_id != WIIMOTE_PRODUCT_ID && it->product_id != WIIMOTE_MP_PRODUCT_ID)
+             continue;
+-        if (std::wcscmp(it->product_string, PRO_CONTROLLER_NAME) == 0)
++        if (it->product_string && std::wcscmp(it->product_string, PRO_CONTROLLER_NAME) == 0)
+             continue;
+         auto dev = hid_open_path(it->path);
+         if (!dev){
+@@ -45,6 +225,7 @@ std::vector<WiimoteDevicePtr> HidapiWiimote::get_devices() {
+     }
+     hid_free_enumeration(device_enumeration);
+     return wiimote_devices;
++#endif
+ }
+ 
+ bool HidapiWiimote::operator==(const WiimoteDevice& rhs) const  {
