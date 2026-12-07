@@ -1,0 +1,78 @@
+name: Build ONM Cemu Wii Remote (Windows x64)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ONM-Wiimote-v0.3.0.patch'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/upstream/dependencies/vcpkg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: cemu-project/Cemu
+          ref: v2.6
+          path: upstream
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and apply ONM patch
+        shell: pwsh
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'ONM-Wiimote-v0.3.0.patch'
+          if ((Get-FileHash $patch -Algorithm SHA256).Hash.ToLower() -ne 'cdd3a4b7af53270cfb09bbd96f0e9b92b8665ca834ad0d6c1878fe7d1ce23120') { throw 'Unexpected patch hash' }
+          git -C upstream apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch does not match upstream Cemu 2.6' }
+          git -C upstream apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+          git -C upstream diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
+          git -C upstream diff --stat
+          if (-not (Select-String -Path upstream/src/Common/version.h -SimpleMatch 'ONM-Wiimote-v0.3.0')) { throw 'Custom version marker missing' }
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.29.0'
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          & ./dependencies/vcpkg/bootstrap-vcpkg.bat
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+      - name: Configure Cemu
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DEMULATOR_VERSION_MAJOR=2 -DEMULATOR_VERSION_MINOR=6 -DEMULATOR_VERSION_PATCH=0 -DCMAKE_BUILD_TYPE=Release '-DVCPKG_INSTALL_OPTIONS=--clean-after-build'
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
+      - name: Compile modified Cemu
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+          if (-not (Test-Path 'bin/Cemu_release.exe')) { throw 'Expected compiled executable not found' }
+      - name: Package modified emulator
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path 'out/Cemu-ONM-2.6' -Force | Out-Null
+          Copy-Item upstream/bin/Cemu_release.exe out/Cemu-ONM-2.6/Cemu.exe
+          Copy-Item upstream/bin/gameProfiles out/Cemu-ONM-2.6/ -Recurse
+          Copy-Item upstream/bin/resources out/Cemu-ONM-2.6/ -Recurse
+          Copy-Item upstream/LICENSE.txt out/LICENSE.txt
+          Copy-Item ONM-Wiimote-v0.3.0.patch out/
+          git -C upstream rev-parse HEAD | Out-File out/UPSTREAM-COMMIT.txt
+          Get-FileHash out/Cemu-ONM-2.6/Cemu.exe -Algorithm SHA256 | Format-List | Out-File out/Cemu-SHA256.txt
+          'Unofficial experimental build. Source: https://github.com/cemu-project/Cemu/tree/v2.6 plus the included patch. Hardware compatibility is unverified.' | Out-File out/BUILD-INFO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ONM-Cemu-2.6-Wiimote-v0.3.0-Windows-x64
+          path: out/
+          if-no-files-found: error
