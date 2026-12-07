@@ -1,10 +1,11 @@
-name: Build ONM Cemu Wii Remote v0.4.0 (Windows x64)
+name: Build ONM Cemu Wii Remote v0.4.1 (Windows x64)
 on:
   workflow_dispatch:
   push:
     paths:
       - 'ONM-Wiimote-v0.3.0.patch'
       - 'ONM-Wiimote-v0.4.0-incremental.patch.xz.b64'
+      - 'ONM-Wiimote-v0.4.1-incremental.patch.xz.b64'
       - '.github/workflows/build.yml'
 permissions:
   contents: read
@@ -37,9 +38,11 @@ jobs:
           from pathlib import Path
           p3 = subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.3.0.patch'])
           p4 = lzma.decompress(base64.b64decode(subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.4.0-incremental.patch.xz.b64'])))
+          p41 = lzma.decompress(base64.b64decode(subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.4.1-incremental.patch.xz.b64'])))
           for name, data, expected in [
               ('verified-v03.patch', p3, 'cdd3a4b7af53270cfb09bbd96f0e9b92b8665ca834ad0d6c1878fe7d1ce23120'),
               ('verified-v04.patch', p4, 'a46e1e6a0d5624015293516e0b2a1bc71c4b779405b53d3faaf27e6b127e5006'),
+              ('verified-v041.patch', p41, 'af893e99dde8cef06f92af6a236c18c1a2cce5d62f95d935a67282f6c774b690'),
           ]:
               actual = hashlib.sha256(data).hexdigest()
               print(name, actual)
@@ -74,6 +77,17 @@ jobs:
           [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
           git -C upstream diff --check
           if ($LASTEXITCODE -ne 0) { throw 'SDK compatibility change failed validation' }
+      - name: Apply v0.4.1 connection handoff and initialization fix
+        shell: pwsh
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'verified-v041.patch'
+          git -C upstream apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'v0.4.1 patch check failed' }
+          git -C upstream apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'v0.4.1 patch failed' }
+          git -C upstream diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'v0.4.1 patch whitespace check failed' }
+          if (-not (Select-String -Path upstream/src/Common/version.h -SimpleMatch 'ONM-Wiimote-v0.4.1')) { throw 'v0.4.1 version marker missing' }
       - uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: '3.29.0'
@@ -124,13 +138,14 @@ jobs:
           Copy-Item upstream/LICENSE.txt out/LICENSE.txt
           Copy-Item verified-v03.patch out/ONM-Wiimote-v0.3.0.patch
           Copy-Item verified-v04.patch out/ONM-Wiimote-v0.4.0-incremental.patch
-          git -C upstream diff --binary --output="$env:GITHUB_WORKSPACE/out/ONM-Wiimote-v0.4.0-full.patch"
+          Copy-Item verified-v041.patch out/ONM-Wiimote-v0.4.1-incremental.patch
+          git -C upstream diff --binary --output="$env:GITHUB_WORKSPACE/out/ONM-Wiimote-v0.4.1-full.patch"
           if ($LASTEXITCODE -ne 0) { throw 'Source patch export failed' }
           git -C upstream rev-parse HEAD | Out-File out/UPSTREAM-COMMIT.txt
           Get-FileHash out/Cemu-ONM-2.6/Cemu.exe -Algorithm SHA256 | Format-List | Out-File out/Cemu-SHA256.txt
           'Unofficial experimental build. Source: https://github.com/cemu-project/Cemu/tree/v2.6 plus included patches, under Cemu MPL-2.0. Windows HID discovery and I/O independently adapted from Dolphin behavior, not a verbatim code port. Reference: https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/WiimoteReal/IOWin.cpp . Use one Wii Remote API per session; restart to switch. Hardware compatibility is unverified.' | Out-File out/BUILD-INFO.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ONM-Cemu-2.6-Wiimote-v0.4.0-Windows-x64
+          name: ONM-Cemu-2.6-Wiimote-v0.4.1-Windows-x64
           path: out/
           if-no-files-found: error
