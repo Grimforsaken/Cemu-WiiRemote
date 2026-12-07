@@ -1,12 +1,10 @@
-name: Build ONM Cemu v0.4 Dolphin-style Wii Remote (Windows x64)
+name: Build ONM Cemu Wii Remote v0.4.0 (Windows x64)
 on:
   workflow_dispatch:
   push:
     paths:
       - 'ONM-Wiimote-v0.3.0.patch'
       - 'ONM-Wiimote-v0.4.0-incremental.patch.xz.b64'
-      - '.github/workflows/build.yml'
-      - 'ONM-Wiimote-v0.4.0-increment.patch.gz.b64'
       - '.github/workflows/build.yml'
 permissions:
   contents: read
@@ -31,20 +29,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify source patches from committed bytes
+      - name: Verify and apply both ONM patches
         shell: pwsh
         run: |
-          python -c "import hashlib,subprocess,pathlib,gzip,base64; p=subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.3.0.patch']); assert hashlib.sha256(p).hexdigest()=='cdd3a4b7af53270cfb09bbd96f0e9b92b8665ca834ad0d6c1878fe7d1ce23120'; pathlib.Path('verified-v03.patch').write_bytes(p); q=gzip.decompress(base64.b64decode(subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.4.0-increment.patch.gz.b64']))); assert hashlib.sha256(q).hexdigest()=='013362615f5b456cab469dbb6ffbe45db49e5f910f47b2fea2d53aed0531be99'; pathlib.Path('verified-v04.patch').write_bytes(q)"
-          if ($LASTEXITCODE -ne 0) { throw 'Source checksum or decoding failed' }
+          @'
+          import base64, hashlib, lzma, subprocess
+          from pathlib import Path
+          p3 = subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.3.0.patch'])
+          p4 = lzma.decompress(base64.b64decode(subprocess.check_output(['git','show','HEAD:ONM-Wiimote-v0.4.0-incremental.patch.xz.b64'])))
+          for name, data, expected in [
+              ('verified-v03.patch', p3, 'cdd3a4b7af53270cfb09bbd96f0e9b92b8665ca834ad0d6c1878fe7d1ce23120'),
+              ('verified-v04.patch', p4, 'a46e1e6a0d5624015293516e0b2a1bc71c4b779405b53d3faaf27e6b127e5006'),
+          ]:
+              actual = hashlib.sha256(data).hexdigest()
+              print(name, actual)
+              if actual != expected:
+                  raise SystemExit('Unexpected patch hash')
+              Path(name).write_bytes(data)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Patch verification failed' }
           git -C upstream config core.autocrlf false
           git -C upstream checkout-index --all --force
-          if ($LASTEXITCODE -ne 0) { throw 'Source checkout normalization failed' }
-          foreach ($file in @('verified-v03.patch', 'verified-v04.patch')) {
-            $patch = Join-Path $env:GITHUB_WORKSPACE $file
+          if ($LASTEXITCODE -ne 0) { throw 'Source normalization failed' }
+          foreach ($name in @('verified-v03.patch','verified-v04.patch')) {
+            $patch = Join-Path $env:GITHUB_WORKSPACE $name
             git -C upstream apply --check $patch
-            if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $file" }
+            if ($LASTEXITCODE -ne 0) { throw "Patch does not apply: $name" }
             git -C upstream apply $patch
-            if ($LASTEXITCODE -ne 0) { throw "Patch application failed: $file" }
+            if ($LASTEXITCODE -ne 0) { throw "Patch application failed: $name" }
           }
           git -C upstream diff --check
           if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
@@ -82,12 +94,12 @@ jobs:
           Copy-Item upstream/bin/resources out/Cemu-ONM-2.6/ -Recurse
           Copy-Item upstream/LICENSE.txt out/LICENSE.txt
           Copy-Item verified-v03.patch out/ONM-Wiimote-v0.3.0.patch
-          Copy-Item verified-v04.patch out/ONM-Wiimote-v0.4.0-increment.patch
-          git -C upstream diff --binary --output="$env:GITHUB_WORKSPACE/out/ONM-Wiimote-v0.4.0.patch"
+          Copy-Item verified-v04.patch out/ONM-Wiimote-v0.4.0-incremental.patch
+          git -C upstream diff --binary --output="$env:GITHUB_WORKSPACE/out/ONM-Wiimote-v0.4.0-full.patch"
           if ($LASTEXITCODE -ne 0) { throw 'Source patch export failed' }
           git -C upstream rev-parse HEAD | Out-File out/UPSTREAM-COMMIT.txt
           Get-FileHash out/Cemu-ONM-2.6/Cemu.exe -Algorithm SHA256 | Format-List | Out-File out/Cemu-SHA256.txt
-          'Unofficial experimental build. Source: https://github.com/cemu-project/Cemu/tree/v2.6 plus the included patches. Independent implementation of Dolphin-style Windows discovery: https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/WiimoteReal/IOWin.cpp . Use only one Wii Remote API per session; restart to switch. Hardware compatibility is unverified.' | Out-File out/BUILD-INFO.txt
+          'Unofficial experimental build. Source: https://github.com/cemu-project/Cemu/tree/v2.6 plus included patches, under Cemu MPL-2.0. Windows HID discovery and I/O independently adapted from Dolphin behavior, not a verbatim code port. Reference: https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/HW/WiimoteReal/IOWin.cpp . Use one Wii Remote API per session; restart to switch. Hardware compatibility is unverified.' | Out-File out/BUILD-INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ONM-Cemu-2.6-Wiimote-v0.4.0-Windows-x64
