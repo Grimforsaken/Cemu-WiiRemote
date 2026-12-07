@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'ONM-Wiimote-v0.3.0.patch'
+      - 'ONM-Wiimote-v0.4.0-incremental.patch.xz.b64'
+      - '.github/workflows/build.yml'
       - 'ONM-Wiimote-v0.4.0-increment.patch.gz.b64'
       - '.github/workflows/build.yml'
 permissions:
