@@ -63,6 +63,17 @@ jobs:
           git -C upstream diff --stat
           if (-not (Select-String -Path upstream/src/Common/version.h -SimpleMatch 'ONM-Wiimote-v0.4.0')) { throw 'Custom version marker missing' }
           if (-not (Select-String -Path upstream/src/input/api/InputAPI.h -SimpleMatch 'Wiimote (Dolphin)')) { throw 'Dolphin-style API missing' }
+      - name: Fix Windows SDK property-key header order
+        shell: pwsh
+        run: |
+          $file = Join-Path $env:GITHUB_WORKSPACE 'upstream/src/input/api/Wiimote/hidapi/HidapiWiimote.cpp'
+          $source = [IO.File]::ReadAllText($file)
+          $pattern = '(?m)^(\s*#\s*include\s*[<"]propkey\.h[>"])'
+          if (-not [regex]::IsMatch($source, $pattern)) { throw 'Expected propkey.h include missing' }
+          $source = [regex]::Replace($source, $pattern, "#include <wtypes.h>`n" + '$1')
+          [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
+          git -C upstream diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'SDK compatibility change failed validation' }
       - uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: '3.29.0'
